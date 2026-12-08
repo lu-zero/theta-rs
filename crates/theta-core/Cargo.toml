@@ -1,0 +1,24 @@
+[package]
+name = "theta-core"
+description = "Weight-space autoencoder for neural network checkpoints"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+burn-tensor = { workspace = true, features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+safetensors = { workspace = true }
+memmap2 = { workspace = true }
+half = { workspace = true }
+anyhow = { workspace = true }
+
+[features]
+default = ["flex"]
+flex = ["burn-tensor/flex"]
+cpu = ["burn-tensor/cpu"]
+cuda = ["burn-tensor/cuda"]
+wgpu = ["burn-tensor/cubecl-wgpu"]
+autodiff = ["burn-tensor/autodiff"]

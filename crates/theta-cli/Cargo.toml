@@ -1,0 +1,19 @@
+[package]
+name = "theta-cli"
+description = "Command-line encode/decode tool for Theta weight latents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+theta-core = { path = "../theta-core" }
+burn-tensor = { workspace = true, features = ["std"] }
+anyhow = { workspace = true }
+
+[features]
+default = ["flex"]
+flex = ["theta-core/flex", "burn-tensor/flex"]
+cpu = ["theta-core/cpu", "burn-tensor/cpu"]
+cuda = ["theta-core/cuda", "burn-tensor/cuda"]
+wgpu = ["theta-core/wgpu", "burn-tensor/cubecl-wgpu"]
