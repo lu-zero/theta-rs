@@ -42,17 +42,31 @@ impl LAPEStore {
         let view = tensors
             .tensor("embeddings")
             .context("LAPE store has no 'embeddings' tensor")?;
-        if view.dtype() != safetensors::Dtype::F32 {
-            bail!("LAPE embeddings must be F32, got {:?}", view.dtype());
-        }
         let dim = *view.shape().last().context("LAPE embeddings are empty")?;
-        let embeddings: Vec<f32> = view
-            .data()
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
+        let embeddings: Vec<f32> = match view.dtype() {
+            safetensors::Dtype::F32 => view
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
+                .collect(),
+            safetensors::Dtype::F16 => view
+                .data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::f16::from_bits(u16::from_le_bytes(*b)).to_f32())
+                .collect(),
+            safetensors::Dtype::BF16 => view
+                .data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| half::bf16::from_bits(u16::from_le_bytes(*b)).to_f32())
+                .collect(),
+            other => bail!("LAPE embeddings must be F32/F16/BF16, got {other:?}"),
+        };
         Self::from_parts(index, embeddings, dim)
     }
 
@@ -97,6 +111,11 @@ impl LAPEStore {
     /// Embedding width.
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Stored layer strings, in index order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.index.iter().map(String::as_str)
     }
 
     /// Look up one layer string.
@@ -183,12 +202,38 @@ pub fn format_shape(shape: &[usize]) -> String {
 
 /// Keep the first `LAPE_DIM` values, cast to f32 and L2-normalize.
 pub fn normalize_producer_embedding(values: &[f32]) -> Vec<f32> {
-    let mut out = values.iter().take(LAPE_DIM).copied().collect::<Vec<f32>>();
-    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-12);
-    for value in &mut out {
-        *value /= norm;
+    normalize_signal(values, "LAPE embedding").unwrap_or_else(|_| vec![0.0; LAPE_DIM])
+}
+
+/// Normalize a LAPE vector and round it through fp16, matching the reference.
+pub fn prepare_lape(values: &[f32]) -> Result<Vec<f32>> {
+    let normalized = normalize_signal(values, "LAPE embedding")?;
+    Ok(normalized
+        .into_iter()
+        .map(|v| half::f16::from_f32(v).to_f32())
+        .collect())
+}
+
+/// Normalize a description vector without the fp16 round-trip.
+pub fn prepare_description(values: &[f32]) -> Result<Vec<f32>> {
+    normalize_signal(values, "description")
+}
+
+fn normalize_signal(values: &[f32], label: &str) -> Result<Vec<f32>> {
+    if values.len() < LAPE_DIM || values[..LAPE_DIM].iter().any(|v| !v.is_finite()) {
+        bail!("{label}: expected at least {LAPE_DIM} finite values");
     }
-    out
+    let mut out = values[..LAPE_DIM].to_vec();
+    let norm = out.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if !norm.is_finite() {
+        bail!("{label}: non-finite norm");
+    }
+    if norm > 0.0 {
+        for value in &mut out {
+            *value /= norm;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

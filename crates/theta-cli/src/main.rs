@@ -4,7 +4,10 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use burn_tensor::Device;
-use theta_core::{ThetaConfig, checkpoint::load_state_dict, pipeline::ThetaPipeline};
+use theta_core::{
+    ThetaConfig, checkpoint::load_state_dict, lape::LAPEStore, pipeline::ThetaPipeline,
+    tokenizer::ThetaTokenizer,
+};
 
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -17,8 +20,34 @@ fn main() -> Result<()> {
                 config.num_layers,
                 config.n_head()
             );
+            println!("usage:");
+            println!("  theta-cli tokenize <state.safetensors>");
+            println!("  theta-cli lape-stats <theta-model-dir>");
+            println!("  theta-cli roundtrip [--zero-lape] <theta-model-dir> <state.safetensors>");
+            Ok(())
+        }
+        [command, directory] if command == "lape-stats" => {
+            let store = LAPEStore::load(&Path::new(directory).join("preprocessing"))?;
+            println!("LAPE entries={} dim={}", store.len(), store.dim());
+            if let Some(key) = store.keys().next() {
+                let values = store.lookup(key).unwrap();
+                let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+                println!("first key: {key}");
+                println!("first vector norm: {norm:.6}");
+            }
+            Ok(())
+        }
+        [command, input] if command == "tokenize" => {
+            let state = load_state_dict(Path::new(input))?;
+            let tokenized = ThetaTokenizer::default().tokenize(&state)?;
             println!(
-                "usage: theta-cli roundtrip [--zero-lape] <theta-model-dir> <state.safetensors>"
+                "{}",
+                serde_json::json!({
+                    "width": tokenized.width,
+                    "tokens": tokenized.tokens,
+                    "mask": tokenized.mask,
+                    "positions": tokenized.positions,
+                })
             );
             Ok(())
         }

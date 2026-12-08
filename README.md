@@ -24,25 +24,26 @@ the plumbing level:
 - encoder/decoder autoencoder and end-to-end pipeline;
 - CLI roundtrip.
 
-Smoke test against θ-200M with a tiny four-tensor MLP, zero LAPE vectors and no
-window padding:
+Smoke test against θ-200M with a tiny four-tensor MLP, zero LAPE vectors and
+2048-token window padding:
 
 ```text
 loaded Theta: d_model=1024 layers=8
 input: 4 tensors
-roundtrip: max|diff|=0.225768 mean|diff|=0.139159 values=26
+roundtrip: max|diff|=0.144282 mean|diff|=0.053072 values=26
 ```
 
-This verifies loading and the full tokenize -> encode -> decode -> detokenize
-path. It is not a quality claim.
+This verifies loading and the full windowed tokenize -> encode -> decode ->
+detokenize path. It is not a quality claim.
+
+Other verified pieces:
+
+- the real LAPE store loads: 1,589,944 entries at width 512;
+- tokenizer parity against the upstream Python implementation on the same
+  fixture: 0 mismatches over 2048 token values, the mask, and all positions.
 
 Known gaps:
 
-- window padding to 2048 tokens is not implemented yet;
-- the 1.6 GB LAPE store has not been exercised; the smoke test supplies zero
-  vectors explicitly;
-- the tokenizer has not yet been cross-checked tensor-by-tensor against the
-  upstream Python implementation;
 - no training or latent refinement;
 - only Burn's `flex` backend is tested.
 

@@ -3,18 +3,22 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use burn_tensor::{Device, Tensor, TensorData};
 
 use crate::{
     checkpoint::load_checkpoint,
     config::ThetaConfig,
-    lape::{LAPEResolver, LAPEStore},
+    lape::{LAPEResolver, LAPEStore, prepare_lape},
     model::autoencoder::ThetaAutoEncoder,
     tokenizer::{StateDict, ThetaTokenizer, TokenizedWeights},
+    windowing::{TokenWindow, make_windows, stitch_windows},
 };
 
-/// Prepared tensors for one encode/decode pass.
+/// Released Theta pipelines use 2048-token windows.
+pub const WINDOW_SIZE: usize = 2048;
+
+/// Prepared tensors for one encode/decode window.
 pub struct PreparedThetaInput {
     pub tokenized: TokenizedWeights,
     pub tokens: Tensor<3>,
@@ -55,14 +59,21 @@ impl ThetaPipeline {
         })
     }
 
-    /// Tokenize a state dict and resolve its per-token LAPE vectors.
-    pub fn prepare(
+    /// Tokenize a state dict, split it into windows and resolve LAPE vectors.
+    pub fn prepare_windows(
         &mut self,
         state: &StateDict,
         lape: Option<&HashMap<String, Vec<f32>>>,
-    ) -> Result<PreparedThetaInput> {
+    ) -> Result<Vec<PreparedThetaInput>> {
         let tokenized = self.tokenizer.tokenize(state)?;
+        let windows = make_windows(&tokenized, WINDOW_SIZE);
         let lape_by_key = self.resolver.resolve(state, lape)?;
+        let mut normalized: HashMap<String, Vec<f32>> = HashMap::new();
+        for (name, values) in lape_by_key {
+            let values =
+                prepare_lape(&values).with_context(|| format!("normalizing LAPE for {name}"))?;
+            normalized.insert(name, values);
+        }
         let layer_names: Vec<&str> = state
             .tensors
             .iter()
@@ -70,45 +81,50 @@ impl ThetaPipeline {
             .map(|entry| entry.name.as_str())
             .collect();
 
-        let rows = tokenized.rows();
-        let mut lape_values = Vec::with_capacity(rows * 512);
-        let mut position_values = Vec::with_capacity(rows * 3);
-        for (row, position) in tokenized.positions.iter().enumerate() {
-            let layer = position[0] as usize;
-            let name = layer_names
-                .get(layer)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("token row {row}: layer {layer} has no tensor"))?;
-            let vector = lape_by_key
-                .get(name)
-                .ok_or_else(|| anyhow::anyhow!("missing LAPE vector for {name}"))?;
-            if vector.len() != 512 {
-                bail!("LAPE for {name} has width {}, expected 512", vector.len());
+        let mut out = Vec::with_capacity(windows.len());
+        for window in windows {
+            let rows = window.positions.len();
+            let mut lape_values = Vec::with_capacity(rows * 512);
+            let mut position_values = Vec::with_capacity(rows * 3);
+            for (row, position) in window.positions.iter().enumerate() {
+                let layer = position[0] as usize;
+                let name = layer_names.get(layer).copied().ok_or_else(|| {
+                    anyhow::anyhow!("token row {row}: layer {layer} has no tensor")
+                })?;
+                let vector = normalized
+                    .get(name)
+                    .ok_or_else(|| anyhow::anyhow!("missing LAPE vector for {name}"))?;
+                lape_values.extend_from_slice(vector);
+                position_values.extend(position.iter().map(|v| *v as f32));
             }
-            lape_values.extend_from_slice(vector);
-            position_values.extend(position.iter().map(|v| *v as f32));
-        }
 
-        let tokens = Tensor::<3>::from_data(
-            TensorData::new(
-                tokenized.tokens.clone(),
-                [1, rows, self.tokenizer.token_width],
-            ),
-            &self.device,
-        );
-        let positions =
-            Tensor::<3>::from_data(TensorData::new(position_values, [1, rows, 3]), &self.device);
-        let lape =
-            Tensor::<3>::from_data(TensorData::new(lape_values, [1, rows, 512]), &self.device);
-        Ok(PreparedThetaInput {
-            tokenized,
-            tokens,
-            positions,
-            lape,
-        })
+            let width = self.tokenizer.token_width;
+            let tokens = Tensor::<3>::from_data(
+                TensorData::new(window.tokens.clone(), [1, rows, width]),
+                &self.device,
+            );
+            let positions = Tensor::<3>::from_data(
+                TensorData::new(position_values, [1, rows, 3]),
+                &self.device,
+            );
+            let lape =
+                Tensor::<3>::from_data(TensorData::new(lape_values, [1, rows, 512]), &self.device);
+            out.push(PreparedThetaInput {
+                tokenized: TokenizedWeights {
+                    tokens: window.tokens,
+                    mask: window.mask,
+                    positions: window.positions,
+                    width,
+                },
+                tokens,
+                positions,
+                lape,
+            });
+        }
+        Ok(out)
     }
 
-    /// Encode a prepared input to `[1, tokens, 128]` latents.
+    /// Encode one prepared window to `[1, tokens, 128]` latents.
     pub fn encode(&self, input: &PreparedThetaInput) -> Tensor<3> {
         self.model.encode(
             input.tokens.clone(),
@@ -117,7 +133,7 @@ impl ThetaPipeline {
         )
     }
 
-    /// Decode latents back to weight tokens.
+    /// Decode one window's latents back to weight tokens.
     pub fn decode(
         &self,
         latents: Tensor<3>,
@@ -132,21 +148,33 @@ impl ThetaPipeline {
         )
     }
 
-    /// Encode and decode, then rebuild the state dict from the reference.
+    /// Encode and decode every window, then rebuild the state dict.
     pub fn roundtrip(
         &mut self,
         state: &StateDict,
         lape: Option<&HashMap<String, Vec<f32>>>,
     ) -> Result<StateDict> {
-        let input = self.prepare(state, lape)?;
-        let latents = self.encode(&input);
-        let decoded = self.decode(latents, &input, None);
-        let values: Vec<f32> = decoded.into_data().try_to_vec()?;
-        self.tokenizer.detokenize(
-            &values,
-            &input.tokenized.mask,
-            &input.tokenized.positions,
-            state,
-        )
+        let prepared = self.prepare_windows(state, lape)?;
+        let mut decoded_windows = Vec::with_capacity(prepared.len());
+        for input in &prepared {
+            let latents = self.encode(input);
+            let decoded = self.decode(latents, input, None);
+            let values: Vec<f32> = decoded.into_data().try_to_vec()?;
+            if values.len() != input.tokenized.tokens.len() {
+                bail!(
+                    "decoded {} values for {} input values",
+                    values.len(),
+                    input.tokenized.tokens.len()
+                );
+            }
+            decoded_windows.push(TokenWindow {
+                tokens: values,
+                mask: input.tokenized.mask.clone(),
+                positions: input.tokenized.positions.clone(),
+            });
+        }
+        let stitched = stitch_windows(&decoded_windows, self.tokenizer.token_width);
+        self.tokenizer
+            .detokenize(&stitched.tokens, &stitched.mask, &stitched.positions, state)
     }
 }

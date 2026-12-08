@@ -9,5 +9,6 @@ pub mod lape;
 pub mod model;
 pub mod pipeline;
 pub mod tokenizer;
+pub mod windowing;
 
 pub use config::ThetaConfig;
