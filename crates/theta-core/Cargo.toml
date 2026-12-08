@@ -9,7 +9,7 @@ repository = "https://github.com/lu-zero/theta-rs"
 documentation = "https://docs.rs/theta-core"
 readme = "README.md"
 keywords = ["theta", "weight-space", "autoencoder", "transformer", "burn"]
-categories = ["machine-learning", "science"]
+categories = ["science"]
 
 [dependencies]
 burn-tensor = { workspace = true, features = ["std"] }
