@@ -2,10 +2,14 @@ use std::collections::HashMap;
 use std::env;
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use burn_tensor::Device;
 use theta_core::{
-    ThetaConfig, checkpoint::load_state_dict, lape::LAPEStore, pipeline::ThetaPipeline,
+    ThetaConfig,
+    checkpoint::load_state_dict,
+    lape::LAPEStore,
+    pipeline::ThetaPipeline,
+    refine::{RefineConfig, refine_window},
     tokenizer::ThetaTokenizer,
 };
 
@@ -24,6 +28,9 @@ fn main() -> Result<()> {
             println!("  theta-cli tokenize <state.safetensors>");
             println!("  theta-cli lape-stats <theta-model-dir>");
             println!("  theta-cli roundtrip [--zero-lape] <theta-model-dir> <state.safetensors>");
+            println!(
+                "  theta-cli refine <theta-model-dir> <state.safetensors> [--steps N] [--lr X] [--window W] [--zero-lape]"
+            );
             Ok(())
         }
         [command, directory] if command == "lape-stats" => {
@@ -57,15 +64,90 @@ fn main() -> Result<()> {
         [command, flag, checkpoint, input] if command == "roundtrip" && flag == "--zero-lape" => {
             roundtrip(checkpoint, input, true)
         }
+        [command, checkpoint, input, rest @ ..] if command == "refine" => {
+            let mut steps = 5usize;
+            let mut lr = 1e-2f32;
+            let mut window = 256usize;
+            let mut zero_lape = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--steps" => {
+                        steps = rest.get(i + 1).context("--steps needs a value")?.parse()?;
+                        i += 2;
+                    }
+                    "--lr" => {
+                        lr = rest.get(i + 1).context("--lr needs a value")?.parse()?;
+                        i += 2;
+                    }
+                    "--window" => {
+                        window = rest.get(i + 1).context("--window needs a value")?.parse()?;
+                        i += 2;
+                    }
+                    "--zero-lape" => {
+                        zero_lape = true;
+                        i += 1;
+                    }
+                    other => bail!("unknown refine option {other:?}"),
+                }
+            }
+            refine(checkpoint, input, steps, lr, window, zero_lape)
+        }
         _ => {
             bail!("usage: theta-cli roundtrip [--zero-lape] <theta-model-dir> <state.safetensors>")
         }
     }
 }
 
+fn refine(
+    checkpoint: &str,
+    input: &str,
+    steps: usize,
+    lr: f32,
+    window: usize,
+    zero_lape: bool,
+) -> Result<()> {
+    let device = Device::flex().autodiff();
+    let mut pipeline = if zero_lape {
+        ThetaPipeline::from_checkpoint_without_lape(Path::new(checkpoint), &device)?
+    } else {
+        ThetaPipeline::from_checkpoint(Path::new(checkpoint), &device)?
+    }
+    .with_window_size(window);
+    let state = load_state_dict(Path::new(input))?;
+    let lape: Option<HashMap<String, Vec<f32>>> = zero_lape.then(|| {
+        state
+            .tensors
+            .iter()
+            .map(|entry| (entry.name.clone(), vec![0.0; 512]))
+            .collect()
+    });
+    let prepared = pipeline.prepare_windows(&state, lape.as_ref())?;
+    let first = prepared.first().context("no windows to refine")?;
+    let report = refine_window(
+        &pipeline,
+        first,
+        &RefineConfig {
+            steps,
+            lr,
+            ..Default::default()
+        },
+    )?;
+    println!(
+        "refine: initial={:.6} final={:.6} best={:.6}",
+        report.initial_loss, report.final_loss, report.best_loss
+    );
+    println!("history: {:?}", report.history);
+    Ok(())
+}
+
 fn roundtrip(checkpoint: &str, input: &str, zero_lape: bool) -> Result<()> {
     let device = Device::flex();
-    let mut pipeline = ThetaPipeline::from_checkpoint(Path::new(checkpoint), &device)?;
+    let mut pipeline = if zero_lape {
+        ThetaPipeline::from_checkpoint_without_lape(Path::new(checkpoint), &device)?
+    } else {
+        ThetaPipeline::from_checkpoint(Path::new(checkpoint), &device)?
+    };
     eprintln!(
         "loaded Theta: d_model={} layers={}",
         pipeline.config.d_model, pipeline.config.num_layers

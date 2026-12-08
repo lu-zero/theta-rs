@@ -33,17 +33,29 @@ pub struct ThetaPipeline {
     pub tokenizer: ThetaTokenizer,
     pub resolver: LAPEResolver,
     pub device: Device,
+    /// Token window used by [`Self::prepare_windows`].
+    pub window_size: usize,
 }
 
 impl ThetaPipeline {
     /// Load `model/config.json`, `model/model.safetensors` and, if present,
     /// the LAPE store from `preprocessing/`.
     pub fn from_checkpoint(directory: &Path, device: &Device) -> Result<Self> {
+        Self::from_checkpoint_inner(directory, device, true)
+    }
+
+    /// Load a checkpoint without touching its LAPE store.
+    pub fn from_checkpoint_without_lape(directory: &Path, device: &Device) -> Result<Self> {
+        Self::from_checkpoint_inner(directory, device, false)
+    }
+
+    fn from_checkpoint_inner(directory: &Path, device: &Device, load_lape: bool) -> Result<Self> {
         let checkpoint = load_checkpoint(directory)?;
         let model =
             ThetaAutoEncoder::from_state_dict(&checkpoint.config, &checkpoint.state, device)?;
         let preprocessing = directory.join("preprocessing");
-        let store = if preprocessing.join("lape_index.json").is_file()
+        let store = if load_lape
+            && preprocessing.join("lape_index.json").is_file()
             && preprocessing.join("lape.safetensors").is_file()
         {
             Some(LAPEStore::load(&preprocessing)?)
@@ -56,7 +68,14 @@ impl ThetaPipeline {
             tokenizer: ThetaTokenizer::default(),
             resolver: LAPEResolver::new(store),
             device: device.clone(),
+            window_size: WINDOW_SIZE,
         })
+    }
+
+    /// Override the token window size (useful for cheaper refinement).
+    pub fn with_window_size(mut self, window_size: usize) -> Self {
+        self.window_size = window_size.max(1);
+        self
     }
 
     /// Tokenize a state dict, split it into windows and resolve LAPE vectors.
@@ -66,7 +85,7 @@ impl ThetaPipeline {
         lape: Option<&HashMap<String, Vec<f32>>>,
     ) -> Result<Vec<PreparedThetaInput>> {
         let tokenized = self.tokenizer.tokenize(state)?;
-        let windows = make_windows(&tokenized, WINDOW_SIZE);
+        let windows = make_windows(&tokenized, self.window_size);
         let lape_by_key = self.resolver.resolve(state, lape)?;
         let mut normalized: HashMap<String, Vec<f32>> = HashMap::new();
         for (name, values) in lape_by_key {

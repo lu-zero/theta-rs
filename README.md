@@ -43,9 +43,19 @@ Other verified pieces:
 - tokenizer parity against the upstream Python implementation on the same
   fixture: 0 mismatches over 2048 token values, the mask, and all positions.
 
+Latent refinement is available with Burn autodiff:
+
+```sh
+cargo run -p theta-cli -- refine /path/to/theta-200M state.safetensors \
+  --steps 20 --lr 0.01 --window 256
+```
+
+On θ-200M, one Adam step at window 64 reduced the masked token MSE from
+`0.010294` to `0.004261`.
+
 Known gaps:
 
-- no training or latent refinement;
+- no full weight training or fine-tuning; only latent refinement;
 - only Burn's `flex` backend is tested.
 
 ## Layout

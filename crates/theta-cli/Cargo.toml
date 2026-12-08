@@ -13,8 +13,9 @@ anyhow = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
-default = ["flex"]
+default = ["flex", "autodiff"]
 flex = ["theta-core/flex", "burn-tensor/flex"]
+autodiff = ["theta-core/autodiff", "burn-tensor/autodiff"]
 cpu = ["theta-core/cpu", "burn-tensor/cpu"]
 cuda = ["theta-core/cuda", "burn-tensor/cuda"]
 wgpu = ["theta-core/wgpu", "burn-tensor/cubecl-wgpu"]

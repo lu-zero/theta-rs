@@ -8,6 +8,8 @@ pub mod config;
 pub mod lape;
 pub mod model;
 pub mod pipeline;
+#[cfg(feature = "autodiff")]
+pub mod refine;
 pub mod tokenizer;
 pub mod windowing;
 
