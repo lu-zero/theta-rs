@@ -113,6 +113,7 @@ maps that back to 256-value tokens.
 crates/theta-core     tokenizer, Transformer, AdaLN, LAPE, VAE, checkpoints, pipeline
 crates/theta-cli      command line: tokenize, lape-stats, roundtrip, refine
 crates/theta-convert  safetensors checkpoint inspection/conversion
+docs/tutorial.md      end-to-end walkthrough with expected outputs
 ```
 
 ## Development
