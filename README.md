@@ -38,7 +38,8 @@ detokenize path. It is not a quality claim.
 
 Other verified pieces:
 
-- the real LAPE store loads: 1,589,944 entries at width 512;
+- the real LAPE store loads (1,589,944 entries at width 512) and was used for
+  a one-tensor θ-200M roundtrip;
 - tokenizer parity against the upstream Python implementation on the same
   fixture: 0 mismatches over 2048 token values, the mask, and all positions.
 
