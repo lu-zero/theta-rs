@@ -81,10 +81,10 @@ impl ThetaAutoEncoder {
         device: &Device,
     ) -> Result<Self> {
         let encoder_blocks = (0..config.num_layers)
-            .map(|index| block_from_state(state, index, false, config, device))
+            .map(|index| block_from_state(state, index, BlockRole::Encoder, config, device))
             .collect::<Result<Vec<_>>>()?;
         let decoder_blocks = (0..config.num_layers)
-            .map(|index| block_from_state(state, index, true, config, device))
+            .map(|index| block_from_state(state, index, BlockRole::Decoder, config, device))
             .collect::<Result<Vec<_>>>()?;
 
         let encoder = ThetaTransformer {
@@ -173,27 +173,48 @@ impl ThetaAutoEncoder {
     }
 }
 
-fn block_from_state(
-    state: &StateDict,
-    index: usize,
-    decoder: bool,
-    config: &ThetaConfig,
-    device: &Device,
-) -> Result<Block> {
-    let side = if decoder { "decoder" } else { "encoder" };
-    let prefix = format!("autoencoder.{side}.transformer.transformer.{index}");
-    let attn_prefix = format!("{prefix}.attn");
-    let mlp_prefix = format!("{prefix}.mlp");
-    Ok(Block {
-        ln_1: if decoder {
-            LayerNorm {
+/// Which half of the autoencoder a block belongs to.
+#[derive(Clone, Copy)]
+enum BlockRole {
+    Encoder,
+    Decoder,
+}
+
+impl BlockRole {
+    fn side(self) -> &'static str {
+        match self {
+            Self::Encoder => "encoder",
+            Self::Decoder => "decoder",
+        }
+    }
+
+    fn ln(self, state: &StateDict, prefix: &str, device: &Device) -> Result<LayerNorm> {
+        match self {
+            Self::Encoder => layer_norm_affine(state, prefix, device),
+            Self::Decoder => Ok(LayerNorm {
                 weight: None,
                 bias: None,
                 eps: 1e-6,
-            }
-        } else {
-            layer_norm_affine(state, &format!("{prefix}.ln_1"), device)?
-        },
+            }),
+        }
+    }
+}
+
+fn block_from_state(
+    state: &StateDict,
+    index: usize,
+    role: BlockRole,
+    config: &ThetaConfig,
+    device: &Device,
+) -> Result<Block> {
+    let prefix = format!(
+        "autoencoder.{}.transformer.transformer.{index}",
+        role.side()
+    );
+    let attn_prefix = format!("{prefix}.attn");
+    let mlp_prefix = format!("{prefix}.mlp");
+    Ok(Block {
+        ln_1: role.ln(state, &format!("{prefix}.ln_1"), device)?,
         attn: SelfAttention {
             c_attn: linear(state, &format!("{attn_prefix}.c_attn"), device)?,
             c_proj: linear(state, &format!("{attn_prefix}.c_proj"), device)?,
@@ -202,25 +223,18 @@ fn block_from_state(
             n_head: config.n_head(),
             head_dim: HEAD_DIM,
         },
-        ln_2: if decoder {
-            LayerNorm {
-                weight: None,
-                bias: None,
-                eps: 1e-6,
-            }
-        } else {
-            layer_norm_affine(state, &format!("{prefix}.ln_2"), device)?
-        },
+        ln_2: role.ln(state, &format!("{prefix}.ln_2"), device)?,
         mlp: Mlp {
             c_fc: linear(state, &format!("{mlp_prefix}.c_fc"), device)?,
             c_proj: linear(state, &format!("{mlp_prefix}.c_proj"), device)?,
         },
-        adaln: decoder
-            .then(|| {
-                linear(state, &format!("{prefix}.adaln.linear"), device)
-                    .map(|linear| AdaLNHead { linear, n: 6 })
-            })
-            .transpose()?,
+        adaln: match role {
+            BlockRole::Decoder => Some(AdaLNHead {
+                linear: linear(state, &format!("{prefix}.adaln.linear"), device)?,
+                n: 6,
+            }),
+            BlockRole::Encoder => None,
+        },
     })
 }
 
@@ -276,4 +290,32 @@ fn layer_norm_affine(state: &StateDict, prefix: &str, device: &Device) -> Result
             .map(|entry| t1(entry, device)),
         eps: 1e-6,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use safetensors::Dtype;
+
+    fn f32_entry(name: &str, values: &[f32]) -> TensorEntry {
+        TensorEntry {
+            name: name.into(),
+            shape: vec![values.len()],
+            dtype: Dtype::F32,
+            data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn block_role_selects_affine_or_parameterless_ln() {
+        let device = Device::flex();
+        let state = StateDict::new(vec![
+            f32_entry("p.ln_1.weight", &[1.0, 2.0]),
+            f32_entry("p.ln_1.bias", &[0.0, 0.0]),
+        ]);
+        let encoder = BlockRole::Encoder.ln(&state, "p.ln_1", &device).unwrap();
+        assert!(encoder.weight.is_some() && encoder.bias.is_some());
+        let decoder = BlockRole::Decoder.ln(&state, "p.ln_1", &device).unwrap();
+        assert!(decoder.weight.is_none() && decoder.bias.is_none());
+    }
 }
