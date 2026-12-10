@@ -16,6 +16,13 @@ pub struct RefineConfig {
     pub eval_every: usize,
 }
 
+impl RefineConfig {
+    /// Evaluation cadence; zero means every step.
+    fn eval_step(&self) -> usize {
+        self.eval_every.max(1)
+    }
+}
+
 impl Default for RefineConfig {
     fn default() -> Self {
         Self {
@@ -32,6 +39,8 @@ impl Default for RefineConfig {
 /// Refinement outcome.
 pub struct RefineReport {
     pub initial_loss: f32,
+    /// Last evaluated loss. The final step always evaluates, so this is the
+    /// loss at `steps`, or `initial_loss` when `steps == 0`.
     pub final_loss: f32,
     pub best_loss: f32,
     pub latents: Tensor<3>,
@@ -120,7 +129,7 @@ pub fn refine_window(
             .context("latent leaf missing from gradients")?;
         latents = adam.step(latents, gradient);
 
-        if step % config.eval_every == 0 || step == config.steps {
+        if step % config.eval_step() == 0 || step == config.steps {
             let loss = evaluate(pipeline, input, &latents, &target, &mask, valid)?;
             history.push(loss);
             if loss < best_loss {
@@ -161,4 +170,23 @@ fn masked_mse(
     let diff = decoded.sub(target);
     let squared = diff.clone().mul(diff);
     squared.mul(mask.float()).sum().div_scalar(valid.max(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_eval_cadence_means_every_step() {
+        let config = RefineConfig {
+            eval_every: 0,
+            ..Default::default()
+        };
+        assert_eq!(config.eval_step(), 1);
+        let config = RefineConfig {
+            eval_every: 5,
+            ..Default::default()
+        };
+        assert_eq!(config.eval_step(), 5);
+    }
 }
