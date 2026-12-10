@@ -93,12 +93,7 @@ impl ThetaPipeline {
                 prepare_lape(&values).with_context(|| format!("normalizing LAPE for {name}"))?;
             normalized.insert(name, values);
         }
-        let layer_names: Vec<&str> = state
-            .tensors
-            .iter()
-            .filter(|entry| entry.is_float() && entry.numel() > 0)
-            .map(|entry| entry.name.as_str())
-            .collect();
+        let layer_names: Vec<&str> = state.layers().map(|entry| entry.name.as_str()).collect();
 
         let mut out = Vec::with_capacity(windows.len());
         for window in windows {

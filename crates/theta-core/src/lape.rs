@@ -149,11 +149,7 @@ impl LAPEResolver {
     ) -> Result<HashMap<String, Vec<f32>>> {
         let mut out = supplied.cloned().unwrap_or_default();
         let mut missing = Vec::new();
-        for entry in state
-            .tensors
-            .iter()
-            .filter(|entry| entry.is_float() && entry.numel() > 0)
-        {
+        for entry in state.layers() {
             if out.contains_key(&entry.name) {
                 continue;
             }

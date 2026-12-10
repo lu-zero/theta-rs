@@ -120,6 +120,13 @@ impl StateDict {
     pub fn get(&self, name: &str) -> Option<&TensorEntry> {
         self.tensors.iter().find(|entry| entry.name == name)
     }
+
+    /// The tokenizer's layer domain: floating, non-empty tensors in order.
+    pub fn layers(&self) -> impl Iterator<Item = &TensorEntry> {
+        self.tensors
+            .iter()
+            .filter(|entry| entry.is_float() && entry.numel() > 0)
+    }
 }
 
 /// Tokenized weights in row-major `[tokens, 256]` form.
@@ -237,33 +244,30 @@ impl ThetaTokenizer {
         }
 
         let mut out = reference.clone();
-        let mut float_idx = 0;
-        for entry in &mut out.tensors {
-            if entry.is_float() && entry.numel() > 0 {
-                let values = &per_layer[float_idx];
-                ensure!(
-                    values.len() == entry.numel(),
-                    "{}: rebuilt {} values for {} elements",
-                    entry.name,
-                    values.len(),
-                    entry.numel()
-                );
-                *entry = entry.with_f32(values)?;
-                float_idx += 1;
-            }
+        let mut layers = per_layer.iter();
+        for entry in out
+            .tensors
+            .iter_mut()
+            .filter(|entry| entry.is_float() && entry.numel() > 0)
+        {
+            let values = layers.next().expect("layer domain desynchronized");
+            ensure!(
+                values.len() == entry.numel(),
+                "{}: rebuilt {} values for {} elements",
+                entry.name,
+                values.len(),
+                entry.numel()
+            );
+            *entry = entry.with_f32(values)?;
         }
+        debug_assert!(layers.next().is_none(), "more layers than float tensors");
         Ok(out)
     }
 
     fn slice_state(&self, state: &StateDict) -> Result<Vec<LayerSlice>> {
         let mut out = Vec::new();
         let mut global = 0i32;
-        for (layer, entry) in state
-            .tensors
-            .iter()
-            .filter(|e| e.is_float() && e.numel() > 0)
-            .enumerate()
-        {
+        for (layer, entry) in state.layers().enumerate() {
             let layer = layer as i32;
             let values = entry.to_f32()?;
             let rows = if entry.shape.len() <= 1 {
@@ -371,6 +375,25 @@ mod tests {
         let tok = ThetaTokenizer::default();
         let encoded = tok.tokenize(&state).unwrap();
         assert_eq!(encoded.rows(), 3);
+        let decoded = tok
+            .detokenize(&encoded.tokens, &encoded.mask, &encoded.positions, &state)
+            .unwrap();
+        assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn non_float_and_empty_tensors_stay_out_of_the_layer_domain() {
+        let mut i8_entry = f32_entry("i8", &[2], &[]);
+        i8_entry.dtype = Dtype::I8;
+        i8_entry.data = vec![7, 9];
+        let state = StateDict::new(vec![
+            f32_entry("w", &[1, 2], &[1.0, 2.0]),
+            i8_entry,
+            f32_entry("empty", &[0], &[]),
+        ]);
+        let tok = ThetaTokenizer::default();
+        let encoded = tok.tokenize(&state).unwrap();
+        assert_eq!(encoded.rows(), 1);
         let decoded = tok
             .detokenize(&encoded.tokens, &encoded.mask, &encoded.positions, &state)
             .unwrap();
